@@ -1,0 +1,18 @@
+# Data and results are large: keep them out of git, keep the folders
+input/pod5/*
+input/fastq/*
+input/reference/*
+db/*
+output/*
+!**/.gitkeep
+
+# Local tools
+software/
+*.tar.gz
+__pycache__/
+
+# Dorado basecalling models (large, downloaded by Dorado)
+models/
+logs_night*/
+dorado_bench/
+night2_results.txt

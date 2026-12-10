@@ -1,0 +1,18 @@
+# Conda environment for the benchmark pipeline (x86-64 and ARM64).
+# Create with:  bash scripts/setup.sh   (or: conda env create -f environment.yml)
+# setup.sh also writes environment.lock.<arch>.yml with the exact versions
+# installed; commit that file so every team member and device runs the same tools.
+# Dorado is not on conda: setup.sh explains how to install it.
+name: nanopore-bench
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12        # pinned: pod5 has no packages for the newest Python yet
+  - seqkit>=2.5        # QC filter + read statistics (2.5+ reports mean read quality)
+  - minimap2>=2.26     # alignment
+  - samtools>=1.17     # sort / index / mapping rate
+  - kraken2>=2.1.3     # classification
+  - pip
+  - pip:
+      - pod5           # inspect, convert (FAST5 -> POD5) and split POD5 files
