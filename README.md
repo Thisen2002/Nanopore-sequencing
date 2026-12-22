@@ -239,6 +239,7 @@ biological results.
 
 ## Version history
 
+- **v3.3** — `LIMIT_<stage>_CPU_WEIGHT` (cgroup `cpu.weight`, a share instead of a cap) and `LIMIT_<stage>_IO_MAX` (cgroup `io.max`, disk bandwidth limit); `WRAP_<stage>` to run a stage under `taskset`, `nice`, `chrt`, `ionice` or any launcher without cgroups; `night5.sh` (core scaling with cpusets, `taskset` and CPU hotplug, threads, cgroup and non-cgroup scheduling mechanisms, disk-heavy neighbour, CPU frequency and power caps, CPU basecalling reference).
 - **v3.2.1** — `summarize_runs.sh`: background speed column fixed (it showed `(usr+sys` instead of the stress-ng `bogo ops/s` value).
 - **v3.2** — Saved Dorado batch-size benchmark: `scripts/make_dorado_benchmark.sh` and
   automatic use in `run_benchmark.sh` (`dorado_benchmark` in `config.txt`, warning when

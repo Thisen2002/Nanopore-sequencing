@@ -123,7 +123,13 @@ Measurement:
              PSI, memory peak, CPU and I/O, and applies LIMIT_* variables:
                LIMIT_<stage>_CPUS="0-1"   LIMIT_<stage>_CPU_MAX="200000 100000"
                LIMIT_<stage>_MEM_MAX="2G" LIMIT_<stage>_IO_WEIGHT="100"
+               LIMIT_<stage>_CPU_WEIGHT="10" (1-10000, default 100: share, not cap)
+               LIMIT_<stage>_IO_MAX="259:0 rbps=50000000 wbps=50000000" (whole disk MAJ:MIN)
              <stage> = basecall | qc | align | classify | index | background
+             Without cgroups, WRAP_<stage>="<command prefix>" runs a stage under
+             any launcher, e.g. WRAP_basecall="taskset -c 0-7",
+             WRAP_align="nice -n 10", WRAP_classify="chrt -b 0", "ionice -c 3"
+             (background: put the prefix in -B instead)
   -p         Record perf counters (IPC, cache-miss %) per stage
   -M         Monitors off (no per-second sampler, mpstat, iostat, nvidia-smi):
              only for measuring monitoring overhead (scripts/measure_overhead.sh)
@@ -413,7 +419,7 @@ tool_version() { command -v "$1" > /dev/null && { "$@" 2>&1 | grep -m1 -E '[0-9]
     echo "minimap2          $(tool_version minimap2 --version)"
     echo "samtools          $(tool_version samtools --version)"
     echo "kraken2           $(tool_version kraken2 --version)"
-    env | grep -E '^(LIMIT_|QC_|MINIMAP2_|KEEP_DATA|DROP_CACHES|DORADO_|KRAKEN_|PERF_EVENTS|SAMPLE_INTERVAL)' | sort | sed 's/^/env               /'
+    env | grep -E '^(LIMIT_|WRAP_|QC_|MINIMAP2_|KEEP_DATA|DROP_CACHES|DORADO_|KRAKEN_|PERF_EVENTS|SAMPLE_INTERVAL)' | sort | sed 's/^/env               /'
 } > "$RUN_DIR/config.txt"
 
 # ── cgroup v2 setup ──────────────────────────────────────────────────────────
@@ -434,7 +440,7 @@ fi
 
 cg_apply_limits() {  # <cgroup dir> <stage>
     local cg=$1 stage=$2 var val file
-    for pair in CPUS:cpuset.cpus CPU_MAX:cpu.max MEM_MAX:memory.max IO_WEIGHT:io.weight; do
+    for pair in CPUS:cpuset.cpus CPU_MAX:cpu.max CPU_WEIGHT:cpu.weight MEM_MAX:memory.max IO_WEIGHT:io.weight IO_MAX:io.max; do
         var="LIMIT_${stage}_${pair%%:*}"; file="${pair#*:}"
         val="${!var:-}"
         [ -n "$val" ] || continue
@@ -582,6 +588,8 @@ run_stage() {  # <batch> <stage> <shell command>
         cg="$CG_RUN/$name"; mkdir -p "$cg"; cg_apply_limits "$cg" "$stage"
         pre+=(bash -c 'echo $$ > "$1/cgroup.procs" || exit 125; shift; exec "$@"' cgwrap "$cg")
     fi
+    local wvar="WRAP_${stage}" wrap=()
+    if [ -n "${!wvar:-}" ]; then read -r -a wrap <<< "${!wvar}"; pre+=("${wrap[@]}"); fi
     $USE_PERF && pre+=(perf stat -x ',' -o "$pfile" -e "$PERF_EVENTS" --)
 
     log "start  $name"
