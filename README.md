@@ -35,9 +35,13 @@ scripts/
   get_reference.sh         DENV-2 reference (NCBI NC_001474.2) + Kraken2 viral DB (--kraken-viral)
   get_test_data.sh         team test POD5 data (Zenodo, R10.4.1 5 kHz) + split into batches
   split_pod5.sh            split POD5 data into N files for batching
+  make_dorado_benchmark.sh save Dorado's GPU batch-size benchmark once per GPU and model
   run_benchmark.sh         run the pipeline once and record all metrics
+  summarize_runs.sh        one row per run (times, latency, queues, per-stage means)
   run_matrix.sh            run the full experiment matrix on one device
   measure_overhead.sh      check that monitoring costs less than 2% of run time
+night1.sh … night4.sh      the laptop night runs (see the team run log)
+dorado_bench/                                          saved Dorado benchmarks (not in git)
 input/pod5/  input/fastq/  input/reference/  db/      data (not in git)
 output/runs/<run_id>/                                  results (not in git)
 ```
@@ -54,6 +58,26 @@ bash scripts/setup.sh --check         # re-check at any time
 
 Setup also sets `DORADO_MODELS_DIR` to `models/` in this folder, so Dorado downloads
 each model once instead of in every run. Discard the first run with each model anyway.
+
+**Save Dorado's GPU benchmark (every GPU device, once per model).** Each batch starts
+a new Dorado. On a GPU without a built-in batch size, every new Dorado first benchmarks
+the GPU: about 2.5 s per batch on an RTX 3050 laptop GPU (half of all basecalling time),
+minutes on some server GPUs. That time is counted as basecalling unless a saved
+benchmark is used:
+
+```bash
+bash scripts/make_dorado_benchmark.sh            # fast and hac; -m "fast hac sup", -i <big POD5 folder>
+```
+
+The input must be a few hundred MB or more (Dorado stops with "Ran out of data while
+benchmarking" otherwise). `run_benchmark.sh` then finds the file in `dorado_bench/` by
+itself (it matches the GPU name and model written inside the file), adds it to the
+Dorado command and records it in `config.txt` as `dorado_benchmark`. It warns when no
+file matches.
+
+**Running as root (cgroups `-g`, perf `-p`):** some systems' `sudo` ignores `-E`, which
+drops the conda variables. Use `sudo env "PATH=$PATH" DORADO_MODELS_DIR="$PWD/models" …`,
+or start a night script that sets them itself.
 
 Commit the `environment.lock.<arch>.yml` file that setup writes, so every device
 runs the same tool versions. Avoid spaces in the folder path.
@@ -132,7 +156,7 @@ on NVIDIA machines and Jetsons), `-t` threads per stage, `-b` files per batch,
 Fixed allocations (the baseline for the allocator) use per-stage cgroup limits:
 
 ```bash
-sudo -E env "PATH=$PATH" LIMIT_align_CPUS=2-3 LIMIT_classify_MEM_MAX=1G \
+sudo env "PATH=$PATH" LIMIT_align_CPUS=2-3 LIMIT_classify_MEM_MAX=1G \
      bash scripts/run_benchmark.sh -q input/fastq/server_fast -b 1 -A 60 -C -g -l pi_fixed
 ```
 
@@ -215,6 +239,11 @@ biological results.
 
 ## Version history
 
+- **v3.2** — Saved Dorado batch-size benchmark: `scripts/make_dorado_benchmark.sh` and
+  automatic use in `run_benchmark.sh` (`dorado_benchmark` in `config.txt`, warning when
+  missing); without it every batch re-benchmarks the GPU. `scripts/summarize_runs.sh`
+  (one results row per run, including background `bogo ops/s`); `night3.sh` and
+  `night4.sh`; `sudo env` instead of `sudo -E` in examples.
 - **v3.1** — `setup.sh --dorado-path` (link an existing Dorado) and a fixed Dorado model
   folder (`models/`); warning for folder paths with spaces; `get_reference.sh --kraken-viral`
   and no re-downloads; `get_test_data.sh` (Zenodo POD5 with checksum check + split);

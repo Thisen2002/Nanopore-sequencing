@@ -82,6 +82,7 @@ KEEP_DATA="${KEEP_DATA:-1}"                # 0 = delete FASTQ/BAM after each bat
 DROP_CACHES="${DROP_CACHES:-0}"            # 1 = drop the page cache before the run (root)
 DORADO_MODELS_DIR="${DORADO_MODELS_DIR:-}" # pre-downloaded models, so downloads are not timed
 DORADO_EXTRA="${DORADO_EXTRA:-}"           # extra dorado basecaller arguments
+DORADO_BENCH_DIR="${DORADO_BENCH_DIR:-$REPO_ROOT/dorado_bench}"  # saved GPU batch-size benchmarks (*.csv)
 KRAKEN_EXTRA="${KRAKEN_EXTRA:-}"           # e.g. "--memory-mapping" on low-RAM devices
 PERF_EVENTS="${PERF_EVENTS:-task-clock,cycles,instructions,cache-references,cache-misses}"
 CG_ROOT="${CG_ROOT:-/sys/fs/cgroup}"      # cgroup v2 mount point
@@ -130,7 +131,7 @@ Measurement:
   -l LABEL   Label stored with the run, e.g. pi5_fast_pipelined_bg2
 
 Environment: QC_MIN_LEN QC_MIN_Q MINIMAP2_PRESET SAMPLE_INTERVAL KEEP_DATA
-             DROP_CACHES DORADO_MODELS_DIR DORADO_EXTRA KRAKEN_EXTRA PERF_EVENTS CG_ROOT
+             DROP_CACHES DORADO_MODELS_DIR DORADO_EXTRA DORADO_BENCH_DIR KRAKEN_EXTRA PERF_EVENTS CG_ROOT
              QUEUE_MIN_WAIT
 
 Examples:
@@ -144,7 +145,7 @@ Examples:
   $0 -i input/pod5/split_8 -b 2 -P -m fast -d cuda:all -l jetson_fast
 
   # Raspberry Pi from FASTQ, each stage in a cgroup, 2 cores for alignment, background load
-  sudo -E env "PATH=\$PATH" LIMIT_align_CPUS=2-3 $0 -q input/fastq/server_fast -b 2 -C -g \\
+  sudo env "PATH=\$PATH" LIMIT_align_CPUS=2-3 $0 -q input/fastq/server_fast -b 2 -C -g \\
        -B "stress-ng --cpu 1 --metrics-brief" -l pi5_fixed
 
   # Explicit files, and a deliberate run without classification
@@ -287,6 +288,37 @@ if [ "$DEVICE" = "auto" ]; then
     if $HAS_GPU || $IS_JETSON; then DEVICE="cuda:all"; else DEVICE="cpu"; fi
 fi
 
+# ── Saved Dorado batch-size benchmark ────────────────────────────────────────
+# Without one, Dorado benchmarks the GPU at the start of EVERY basecall (each batch is a
+# new Dorado process): ~2.5 s per batch on an RTX 3050 laptop GPU, minutes on some server
+# GPUs. That time would be measured as basecalling. scripts/make_dorado_benchmark.sh saves
+# the benchmark once per GPU and model; here it is picked up automatically.
+DORADO_BENCH_FILE="none"
+if [ "$INPUT_MODE" = "pod5" ] && [[ "$DEVICE" == cuda* ]]; then
+    if [[ "$DORADO_EXTRA" == *batchsize-benchmarks-file* ]]; then
+        DORADO_BENCH_FILE="given in DORADO_EXTRA"
+    else
+        gpu_name=""
+        $HAS_GPU && gpu_name=$(nvidia-smi --query-gpu=name --format=csv,noheader 2> /dev/null | head -n 1)
+        model_key="$(basename "$MODEL")"
+        case $model_key in fast|hac|sup) model_key="_${model_key}@" ;; esac
+        for f in "$DORADO_BENCH_DIR"/*.csv; do
+            [ -s "$f" ] || continue
+            if awk -F, -v g="$gpu_name" -v m="$model_key" \
+                   '(g == "" || $1 == g) && index($2, m) {found = 1} END {exit !found}' "$f"; then
+                DORADO_BENCH_FILE="$f"; break
+            fi
+        done
+        if [ "$DORADO_BENCH_FILE" != "none" ]; then
+            DORADO_EXTRA="${DORADO_EXTRA:+$DORADO_EXTRA }--batchsize-benchmarks-file $(q "$DORADO_BENCH_FILE")"
+        else
+            warn "No saved Dorado benchmark for GPU '${gpu_name:-unknown}' and model '$MODEL' in $DORADO_BENCH_DIR:"
+            warn "  Dorado will benchmark the GPU at every basecall and that time counts as basecalling."
+            warn "  Make one first: bash scripts/make_dorado_benchmark.sh -m $MODEL"
+        fi
+    fi
+fi
+
 # ── Collect inputs and build batches ─────────────────────────────────────────
 if [ "$INPUT_MODE" = "pod5" ]; then
     mapfile -t FILES < <(find "$INPUT_DIR" -type f -name '*.pod5' | sort)
@@ -376,6 +408,7 @@ tool_version() { command -v "$1" > /dev/null && { "$@" 2>&1 | grep -m1 -E '[0-9]
     echo "background        ${BG_CMD:-none}"
     echo "cgroups / perf    $USE_CGROUPS / $USE_PERF"
     echo "dorado            $(tool_version dorado --version)"
+    echo "dorado_benchmark  $DORADO_BENCH_FILE"
     echo "seqkit            $(tool_version seqkit version)"
     echo "minimap2          $(tool_version minimap2 --version)"
     echo "samtools          $(tool_version samtools --version)"
@@ -387,7 +420,7 @@ tool_version() { command -v "$1" > /dev/null && { "$@" 2>&1 | grep -m1 -E '[0-9]
 CG_RUN=""
 if $USE_CGROUPS; then
     [ -f "$CG_ROOT/cgroup.controllers" ] || die "-g needs cgroup v2 mounted at $CG_ROOT (set CG_ROOT)"
-    [ "$(id -u)" -eq 0 ] || die "-g needs root: sudo -E env \"PATH=\$PATH\" $0 ..."
+    [ "$(id -u)" -eq 0 ] || die "-g needs root: sudo env \"PATH=\$PATH\" $0 ..."
     CG_PARENT="$CG_ROOT/nanobench"
     CG_RUN="$CG_PARENT/$RUN_ID"
     mkdir -p "$CG_RUN" || die "cannot create $CG_RUN"

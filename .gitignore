@@ -14,5 +14,9 @@ __pycache__/
 # Dorado basecalling models (large, downloaded by Dorado)
 models/
 logs_night*/
-dorado_bench/
+dorado_bench/*
+!dorado_bench/.gitkeep
 night2_results.txt
+night*_progress.log
+stream_a*.log
+night*_results.txt

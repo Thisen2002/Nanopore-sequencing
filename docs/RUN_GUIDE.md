@@ -1,7 +1,7 @@
-# Nanopore pipeline v3.1 — quick run guide
+# Nanopore pipeline v3.2 — quick run guide
 
 The full team guide (explanations, expected results, troubleshooting) is the shared
-doc "Nanopore pipeline v3.1 — team run guide". This file is the command sheet for
+doc "Nanopore pipeline v3.1 — team run guide" (updated for v3.2). This file is the command sheet for
 running offline, e.g. on the server. Replace everything in `< >` with a real value;
 `<device>` is your label, e.g. `laptopB` or `server`.
 
@@ -9,7 +9,7 @@ running offline, e.g. on the server. Replace everything in `< >` with a real val
 
 ```bash
 mkdir -p ~/fyp && cd ~/fyp                     # a folder path WITHOUT spaces
-unzip ~/Downloads/nanopore_pipeline_v3.1.zip
+git clone -b pipeline-v3.2 https://github.com/Thisen2002/Nanopore-sequencing.git nanopore_pipeline
 cd nanopore_pipeline
 
 bash scripts/setup.sh --with-dorado            # x86-64 laptop/server: downloads Dorado 2.1.2
@@ -27,6 +27,16 @@ bash scripts/setup.sh --check                  # all required items [ok]
 dorado --version                               # 2.1.2
 echo $DORADO_MODELS_DIR                        # .../nanopore_pipeline/models
 ```
+
+On a machine with an NVIDIA GPU, save Dorado's GPU benchmark once (after step 2,
+needs a few hundred MB of POD5, e.g. the main dataset):
+
+```bash
+bash scripts/make_dorado_benchmark.sh -i input/pod5/<big folder>   # writes dorado_bench/<gpu>_fast.csv, _hac.csv
+```
+
+Every run then shows `dorado_benchmark  .../dorado_bench/...csv` in `config.txt`.
+Without it, each batch spends seconds (laptop) to minutes (some servers) benchmarking.
 
 ## 2. Reference, Kraken2 database, test data
 
@@ -105,5 +115,9 @@ and database · at least 3 repeats · always `-l <device>_<what>`.
 | `dorado [no]` | `bash scripts/setup.sh --no-apt --no-conda --dorado-path <dorado folder>`; new terminal |
 | `syntax error near unexpected token 'newline'` | a `< >` placeholder was pasted as-is |
 | No / several reference(s) or database(s) | `bash scripts/get_reference.sh --kraken-viral`; keep one of each, or pass `-r` / `-k` |
+| `WARN: No saved Dorado benchmark` | `bash scripts/make_dorado_benchmark.sh -m <model> -i <big POD5 folder>` |
+| `Ran out of data while benchmarking` | give `make_dorado_benchmark.sh` a bigger POD5 folder (`-i`) |
+| `sudo: ... '-E' is ignored` | use `sudo env "PATH=$PATH" DORADO_MODELS_DIR="$PWD/models" ...` |
+| Results table for many runs | `bash scripts/summarize_runs.sh '<label regex>'` |
 | CUDA / out-of-memory in basecalling | see `output/runs/<run_id>/logs/b001_basecall.log`; try `DORADO_EXTRA="--batchsize 64"` |
 | Data is R9.4.1 or 4 kHz (e.g. seaweed set) | cannot be basecalled by Dorado ≥ 1.0; use R10.4.1 5 kHz data |
