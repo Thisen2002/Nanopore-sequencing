@@ -32,7 +32,7 @@ for d in "$OUT_ROOT"/runs/run_*; do
                    printf "%s%s", (k > 1 ? "\t" : ""), (n[st] ? sprintf("%.2f", w[st] / n[st]) : "NA")}}' "$d/stages.tsv")
     bg=NA
     if [ -f "$d/monitor/background.log" ]; then
-        bg=$(awk '/metrc:/ && !/stressor/ && NF >= 9 {print $(NF-1); exit}' "$d/monitor/background.log")
+        bg=$(awk '/metrc:/ && $5 ~ /^[0-9]+$/ {print $(NF-1); exit}' "$d/monitor/background.log")
         [ -n "$bg" ] || bg=NA
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$batches" "${mk:-NA}" "${fpm:-NA}" \

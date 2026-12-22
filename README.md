@@ -239,6 +239,7 @@ biological results.
 
 ## Version history
 
+- **v3.2.1** — `summarize_runs.sh`: background speed column fixed (it showed `(usr+sys` instead of the stress-ng `bogo ops/s` value).
 - **v3.2** — Saved Dorado batch-size benchmark: `scripts/make_dorado_benchmark.sh` and
   automatic use in `run_benchmark.sh` (`dorado_benchmark` in `config.txt`, warning when
   missing); without it every batch re-benchmarks the GPU. `scripts/summarize_runs.sh`
