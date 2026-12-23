@@ -124,6 +124,7 @@ Measurement:
                LIMIT_<stage>_CPUS="0-1"   LIMIT_<stage>_CPU_MAX="200000 100000"
                LIMIT_<stage>_MEM_MAX="2G" LIMIT_<stage>_IO_WEIGHT="100"
                LIMIT_<stage>_CPU_WEIGHT="10" (1-10000, default 100: share, not cap)
+               LIMIT_<stage>_MEM_HIGH="1G" (memory.high: reclaim and slow down above it)
                LIMIT_<stage>_IO_MAX="259:0 rbps=50000000 wbps=50000000" (whole disk MAJ:MIN)
              <stage> = basecall | qc | align | classify | index | background
              Without cgroups, WRAP_<stage>="<command prefix>" runs a stage under
@@ -136,7 +137,7 @@ Measurement:
   -o DIR     Output root (default: output)
   -l LABEL   Label stored with the run, e.g. pi5_fast_pipelined_bg2
 
-Environment: QC_MIN_LEN QC_MIN_Q MINIMAP2_PRESET SAMPLE_INTERVAL KEEP_DATA
+Environment: QC_MIN_LEN QC_MIN_Q MINIMAP2_PRESET SAMPLE_INTERVAL KEEP_DATA DATA_ROOT
              DROP_CACHES DORADO_MODELS_DIR DORADO_EXTRA DORADO_BENCH_DIR KRAKEN_EXTRA PERF_EVENTS CG_ROOT
              QUEUE_MIN_WAIT
 
@@ -358,6 +359,7 @@ RUN_ID="run_$(date +%Y%m%d_%H%M%S)${LABEL:+_$LABEL}"
 RUNS_DIR="$OUT_ROOT/runs"
 RUN_DIR="$RUNS_DIR/$RUN_ID"
 DATA_DIR="$RUN_DIR/data"
+[ -n "${DATA_ROOT:-}" ] && DATA_DIR="$DATA_ROOT/$RUN_ID"   # e.g. DATA_ROOT=/dev/shm/nanopore: working files in RAM
 LOG_DIR="$RUN_DIR/logs"
 MON_DIR="$RUN_DIR/monitor"
 STAGES_TSV="$RUN_DIR/stages.tsv"
@@ -419,7 +421,7 @@ tool_version() { command -v "$1" > /dev/null && { "$@" 2>&1 | grep -m1 -E '[0-9]
     echo "minimap2          $(tool_version minimap2 --version)"
     echo "samtools          $(tool_version samtools --version)"
     echo "kraken2           $(tool_version kraken2 --version)"
-    env | grep -E '^(LIMIT_|WRAP_|QC_|MINIMAP2_|KEEP_DATA|DROP_CACHES|DORADO_|KRAKEN_|PERF_EVENTS|SAMPLE_INTERVAL)' | sort | sed 's/^/env               /'
+    env | grep -E '^(LIMIT_|WRAP_|DATA_ROOT|QC_|MINIMAP2_|KEEP_DATA|DROP_CACHES|DORADO_|KRAKEN_|PERF_EVENTS|SAMPLE_INTERVAL)' | sort | sed 's/^/env               /'
 } > "$RUN_DIR/config.txt"
 
 # ── cgroup v2 setup ──────────────────────────────────────────────────────────
@@ -440,7 +442,7 @@ fi
 
 cg_apply_limits() {  # <cgroup dir> <stage>
     local cg=$1 stage=$2 var val file
-    for pair in CPUS:cpuset.cpus CPU_MAX:cpu.max CPU_WEIGHT:cpu.weight MEM_MAX:memory.max IO_WEIGHT:io.weight IO_MAX:io.max; do
+    for pair in CPUS:cpuset.cpus CPU_MAX:cpu.max CPU_WEIGHT:cpu.weight MEM_MAX:memory.max MEM_HIGH:memory.high IO_WEIGHT:io.weight IO_MAX:io.max; do
         var="LIMIT_${stage}_${pair%%:*}"; file="${pair#*:}"
         val="${!var:-}"
         [ -n "$val" ] || continue
@@ -840,6 +842,11 @@ else
     log "Monitors off (-M): no per-second sampling"
 fi
 PIPE_T0=$(now)
+RUN_E0=$(rapl_uj)
+if $HAS_GPU && [ "$MONITORS" = true ]; then
+    nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits -l 1 > "$MON_DIR/gpu_power.log" 2> /dev/null &
+    GPU_POWER_PID=$!
+fi
 start_background
 
 # Build the minimap2 index once (a real pipeline reuses it across batches)
@@ -863,10 +870,15 @@ fi
 rm -f "$RUN_DIR/.producer_done"
 
 PIPE_T1=$(now)
+RUN_E1=$(rapl_uj)
+[ -n "${GPU_POWER_PID:-}" ] && kill "$GPU_POWER_PID" 2> /dev/null
 stop_background
 for p in "${MON_PIDS[@]}"; do kill "$p" 2> /dev/null; done
 wait 2> /dev/null
 MON_PIDS=()
+if [ -n "${DATA_ROOT:-}" ] && [ -d "$DATA_DIR" ]; then   # working files were outside the run folder
+    if [ "$KEEP_DATA" = "0" ]; then rm -rf "$DATA_DIR"; else mkdir -p "$RUN_DIR/data" && mv "$DATA_DIR"/* "$RUN_DIR/data/" 2> /dev/null; rmdir "$DATA_DIR" 2> /dev/null; fi
+fi
 
 STATUS="ok"; failed && STATUS="FAILED"
 write_events
@@ -880,6 +892,22 @@ table() {
 # =============================================================================
 # SUMMARY
 # =============================================================================
+energy_line() {  # whole-run energy: CPU package (RAPL counter) and GPU (nvidia-smi power samples)
+    local wrap cpu_j gpu_w
+    wrap=$(cat /sys/class/powercap/intel-rapl:0/max_energy_range_uj 2> /dev/null || echo 0)
+    cpu_j=$(awk -v a="$RUN_E0" -v b="$RUN_E1" -v w="$wrap" 'BEGIN {if (a == "NA" || b == "NA") print "NA"; else {d = b - a; if (d < 0) d += w; printf "%.0f", d / 1e6}}')
+    gpu_w=NA
+    if [ -s "$MON_DIR/gpu_power.log" ]; then   # one line per GPU per second: total watts = sum / samples
+        local ngpu; ngpu=$(nvidia-smi -L 2> /dev/null | wc -l); [ "$ngpu" -ge 1 ] || ngpu=1
+        gpu_w=$(awk -v g="$ngpu" '$1 ~ /^[0-9.]+$/ {t += $1; n++} END {if (n >= g) printf "%.1f", t / (n / g); else print "NA"}' "$MON_DIR/gpu_power.log")
+    fi
+    awk -v c="$cpu_j" -v g="$gpu_w" -v m="$MAKESPAN" -v rb="$RAW_BASES" 'BEGIN {
+        printf "  Energy, CPU package (RAPL):                     %s\n", (c == "NA" ? "not available" : sprintf("%s J (average %.1f W)", c, c / m))
+        printf "  Energy, GPU (nvidia-smi samples):               %s\n", (g == "NA" ? "not available" : sprintf("%.0f J (average %s W)", g * m, g))
+        if (c != "NA" && rb > 0) printf "  CPU package energy per million bases:           %.1f J\n", c / (rb / 1e6)
+    }'
+}
+
 MAKESPAN=$(awk -v a="$PIPE_T0" -v b="$PIPE_T1" 'BEGIN {printf "%.2f", b - a}')
 
 # Per-batch latency (arrival -> result), queues, and whether the device keeps up.
@@ -928,6 +956,7 @@ read -r RAW_READS RAW_BASES <<< "$(awk -F'\t' 'NR > 1 && $3 != "NA" {r += $3; b 
             printf "  Reads in / bases in:                           %d / %d\n", rr, rb
             if (m > 0) printf "  Throughput:                                    %.1f reads/s, %.0f bases/s\n", rr / m, rb / m
         }' "$STAGES_TSV"
+    energy_line
     echo "  Compare bases/s with the sequencer output rate for the run to see whether analysis keeps pace."
     echo
     echo "--- Per-batch latency and queues (events.tsv, queue_timeline.tsv)"
