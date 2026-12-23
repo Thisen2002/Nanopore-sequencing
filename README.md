@@ -239,6 +239,7 @@ biological results.
 
 ## Version history
 
+- **v3.3.2** — `BG_FREEZE` freezes the `-B` background program with cgroup `cgroup.freeze` (needs `-g`): `always`, `queue:N` (frozen while N or more batches wait, released when none wait: a first feedback controller), or `cycle:ON:OFF`; the summary reports how long it was frozen. `night7.sh` (freezing, very hard caps, a memory limit on classification, desktop on vs off).
 - **v3.3.1** — Whole-run energy in `summary.txt` (CPU package from RAPL, GPU from `nvidia-smi` power samples, CPU joules per million bases) and in `summarize_runs.sh` (`cpu_energy_j`, `gpu_energy_j`); `LIMIT_<stage>_MEM_HIGH` (cgroup `memory.high`); `DATA_ROOT` to keep a run's working files elsewhere, e.g. in RAM (`/dev/shm`); `night6.sh`. The analysis itself (tools, models, settings) is unchanged.
 - **v3.3** — `LIMIT_<stage>_CPU_WEIGHT` (cgroup `cpu.weight`, a share instead of a cap) and `LIMIT_<stage>_IO_MAX` (cgroup `io.max`, disk bandwidth limit); `WRAP_<stage>` to run a stage under `taskset`, `nice`, `chrt`, `ionice` or any launcher without cgroups; `night5.sh` (core scaling with cpusets, `taskset` and CPU hotplug, threads, cgroup and non-cgroup scheduling mechanisms, disk-heavy neighbour, CPU frequency and power caps, CPU basecalling reference).
 - **v3.2.1** — `summarize_runs.sh`: background speed column fixed (it showed `(usr+sys` instead of the stress-ng `bogo ops/s` value).

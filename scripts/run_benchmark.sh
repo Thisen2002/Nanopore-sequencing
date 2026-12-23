@@ -82,6 +82,7 @@ KEEP_DATA="${KEEP_DATA:-1}"                # 0 = delete FASTQ/BAM after each bat
 DROP_CACHES="${DROP_CACHES:-0}"            # 1 = drop the page cache before the run (root)
 DORADO_MODELS_DIR="${DORADO_MODELS_DIR:-}" # pre-downloaded models, so downloads are not timed
 DORADO_EXTRA="${DORADO_EXTRA:-}"           # extra dorado basecaller arguments
+BG_FREEZE="${BG_FREEZE:-}"                  # freeze the -B program: always | queue:N | cycle:ON:OFF (needs -g)
 DORADO_BENCH_DIR="${DORADO_BENCH_DIR:-$REPO_ROOT/dorado_bench}"  # saved GPU batch-size benchmarks (*.csv)
 KRAKEN_EXTRA="${KRAKEN_EXTRA:-}"           # e.g. "--memory-mapping" on low-RAM devices
 PERF_EVENTS="${PERF_EVENTS:-task-clock,cycles,instructions,cache-references,cache-misses}"
@@ -125,6 +126,9 @@ Measurement:
                LIMIT_<stage>_MEM_MAX="2G" LIMIT_<stage>_IO_WEIGHT="100"
                LIMIT_<stage>_CPU_WEIGHT="10" (1-10000, default 100: share, not cap)
                LIMIT_<stage>_MEM_HIGH="1G" (memory.high: reclaim and slow down above it)
+             BG_FREEZE (with -g and -B) freezes the background program (cgroup.freeze):
+               always = for the whole run; queue:N = while N or more batches wait
+               (unfrozen when none wait); cycle:ON:OFF = frozen ON s, then running OFF s
                LIMIT_<stage>_IO_MAX="259:0 rbps=50000000 wbps=50000000" (whole disk MAJ:MIN)
              <stage> = basecall | qc | align | classify | index | background
              Without cgroups, WRAP_<stage>="<command prefix>" runs a stage under
@@ -137,7 +141,7 @@ Measurement:
   -o DIR     Output root (default: output)
   -l LABEL   Label stored with the run, e.g. pi5_fast_pipelined_bg2
 
-Environment: QC_MIN_LEN QC_MIN_Q MINIMAP2_PRESET SAMPLE_INTERVAL KEEP_DATA DATA_ROOT
+Environment: QC_MIN_LEN QC_MIN_Q MINIMAP2_PRESET SAMPLE_INTERVAL KEEP_DATA DATA_ROOT BG_FREEZE
              DROP_CACHES DORADO_MODELS_DIR DORADO_EXTRA DORADO_BENCH_DIR KRAKEN_EXTRA PERF_EVENTS CG_ROOT
              QUEUE_MIN_WAIT
 
@@ -421,7 +425,7 @@ tool_version() { command -v "$1" > /dev/null && { "$@" 2>&1 | grep -m1 -E '[0-9]
     echo "minimap2          $(tool_version minimap2 --version)"
     echo "samtools          $(tool_version samtools --version)"
     echo "kraken2           $(tool_version kraken2 --version)"
-    env | grep -E '^(LIMIT_|WRAP_|DATA_ROOT|QC_|MINIMAP2_|KEEP_DATA|DROP_CACHES|DORADO_|KRAKEN_|PERF_EVENTS|SAMPLE_INTERVAL)' | sort | sed 's/^/env               /'
+    env | grep -E '^(LIMIT_|WRAP_|DATA_ROOT|BG_FREEZE|QC_|MINIMAP2_|KEEP_DATA|DROP_CACHES|DORADO_|KRAKEN_|PERF_EVENTS|SAMPLE_INTERVAL)' | sort | sed 's/^/env               /'
 } > "$RUN_DIR/config.txt"
 
 # ── cgroup v2 setup ──────────────────────────────────────────────────────────
@@ -547,6 +551,62 @@ start_background() {
     setsid bash -c "${enter}exec $BG_CMD" > "$MON_DIR/background.log" 2>&1 &
     BG_PID=$!
     log "Background load started (pid $BG_PID): $BG_CMD"
+}
+
+backlog() {  # batches waiting right now (for basecalling + for analysis)
+    local arrived started ready an
+    if $STREAMING; then
+        arrived=$(awk -v t0="$STREAM_T0" -v a="$ARRIVAL" -v n="$(now)" -v N="$N_BATCHES" \
+                  'BEGIN {k = int((n - t0) / a) + 1; if (k > N) k = N; if (k < 0) k = 0; print k}')
+    else
+        arrived=$N_BATCHES
+    fi
+    started=$(ls "$DATA_DIR"/*/.t_bc_start 2> /dev/null | wc -l)
+    ready=$(ls "$DATA_DIR"/*/.t_ready 2> /dev/null | wc -l)
+    an=$(ls "$DATA_DIR"/*/.t_an_start 2> /dev/null | wc -l)
+    if [ "$INPUT_MODE" = "pod5" ]; then echo $(( arrived - started + ready - an )); else echo $(( arrived - an )); fi
+}
+
+FREEZER_PID=""
+start_freezer() {
+    [ -n "$BG_FREEZE" ] || return 0
+    [ -n "${BG_CG:-}" ] || { warn "BG_FREEZE needs -g and -B: ignored"; return 0; }
+    local f="$BG_CG/cgroup.freeze" flog="$MON_DIR/freeze.log"
+    [ -w "$f" ] || { warn "cgroup.freeze not available: BG_FREEZE ignored"; return 0; }
+    (
+        st=0
+        printf '%s\t0\n' "$(now)" > "$flog"
+        setst() { [ "$1" = "$st" ] && return 0; echo "$1" > "$f"; st=$1; printf '%s\t%s\n' "$(now)" "$1" >> "$flog"; }
+        trap 'echo 0 > "$f"; printf "%s\t0\n" "$(now)" >> "$flog"; exit 0' TERM
+        case $BG_FREEZE in
+            always)  setst 1; while :; do sleep 0.5; done ;;
+            cycle:*) IFS=: read -r _ on off <<< "$BG_FREEZE"
+                     while :; do setst 1; sleep "$on"; setst 0; sleep "$off"; done ;;
+            queue:*) th=${BG_FREEZE#queue:}
+                     while :; do
+                         q=$(backlog)
+                         if [ "$q" -ge "$th" ]; then setst 1; elif [ "$q" -le 0 ]; then setst 0; fi
+                         sleep 0.5
+                     done ;;
+            *) echo "unknown BG_FREEZE=$BG_FREEZE" >&2 ;;
+        esac
+    ) &
+    FREEZER_PID=$!
+    log "Background freezing: $BG_FREEZE"
+}
+stop_freezer() {  # unfreeze first: a frozen program cannot react to the stop signal
+    [ -n "$FREEZER_PID" ] || return 0
+    kill -TERM "$FREEZER_PID" 2> /dev/null; wait "$FREEZER_PID" 2> /dev/null
+    [ -n "${BG_CG:-}" ] && echo 0 > "$BG_CG/cgroup.freeze" 2> /dev/null
+    FREEZER_PID=""
+}
+freeze_line() {
+    [ -s "$MON_DIR/freeze.log" ] || return 0
+    awk -F'\t' -v t1="$PIPE_T1" '
+        NR == 1 {t0 = $1; last = $1; s = $2; next}
+        {x = ($1 > t1 ? t1 : $1); if (s == 1) fr += x - last; if ($2 == 1 && s == 0) n++; last = x; s = $2}
+        END {if (s == 1) fr += t1 - last; tot = t1 - t0
+             printf "  Background frozen (BG_FREEZE):                   %.0f s of %.0f s (%.0f%%), %d times\n", fr, tot, (tot > 0 ? 100 * fr / tot : 0), n}' "$MON_DIR/freeze.log"
 }
 
 stop_background() {
@@ -811,6 +871,7 @@ write_events() {  # events.tsv (one row per batch) and queue_timeline.tsv
 # ── Cleanup on exit or Ctrl-C ────────────────────────────────────────────────
 cleanup() {
     trap - EXIT INT TERM
+    stop_freezer
     stop_background
     for p in "${MON_PIDS[@]}"; do kill "$p" 2> /dev/null; done
     local jobs_left; jobs_left=$(jobs -p)
@@ -858,6 +919,7 @@ fi
 
 # The arrival schedule starts once setup (the index) is done: batch i arrives at i x ARRIVAL
 STREAM_T0=$(now)
+start_freezer
 $STREAMING && log "Streaming: a batch arrives every ${ARRIVAL}s (${N_BATCHES} batches over $(awk -v a="$ARRIVAL" -v n="$N_BATCHES" 'BEGIN {printf "%.0f", a * (n - 1)}')s)"
 if $PIPELINED; then
     WORKER_PIDS=()
@@ -872,6 +934,7 @@ rm -f "$RUN_DIR/.producer_done"
 PIPE_T1=$(now)
 RUN_E1=$(rapl_uj)
 [ -n "${GPU_POWER_PID:-}" ] && kill "$GPU_POWER_PID" 2> /dev/null
+stop_freezer
 stop_background
 for p in "${MON_PIDS[@]}"; do kill "$p" 2> /dev/null; done
 wait 2> /dev/null
@@ -957,6 +1020,7 @@ read -r RAW_READS RAW_BASES <<< "$(awk -F'\t' 'NR > 1 && $3 != "NA" {r += $3; b 
             if (m > 0) printf "  Throughput:                                    %.1f reads/s, %.0f bases/s\n", rr / m, rb / m
         }' "$STAGES_TSV"
     energy_line
+    freeze_line
     echo "  Compare bases/s with the sequencer output rate for the run to see whether analysis keeps pace."
     echo
     echo "--- Per-batch latency and queues (events.tsv, queue_timeline.tsv)"
